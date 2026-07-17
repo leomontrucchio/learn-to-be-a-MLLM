@@ -87,9 +87,9 @@ def print_markdown_summary_visa(mean_vals):
     q4, q3, q2, q1 = get_quartile_row('q4'), get_quartile_row('q3'), get_quartile_row('q2'), get_quartile_row('q1')
 
     print("\n" + "="*80)
-    print(f"=== MEAN METRICS (VisA) ===")
+    print("=== MEAN METRICS (VisA) ===")
     print("="*80)
-    print(f"P-AUROC  |  I-AUROC")
+    print("P-AUROC  |  I-AUROC")
     print(f"  {p_auc:.3f}   |   {i_auc:.3f}\n")
     header = f" {'QUARTILE':^8} | {'AUPRO@30%':^11} | {'AUPRO@10%':^11} | {'AUPRO@5%':^10} | {'AUPRO@1%':^10} |"
     print("-" * len(header))

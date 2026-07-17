@@ -1,18 +1,16 @@
 import argparse
 import os
+import sys
+import time
 import torch
 import torchvision
 from tqdm import tqdm
 import numpy as np
 import pandas as pd
-import tifffile
 import subprocess
 import json
 import glob
-import matplotlib.pyplot as plt
 from PIL import Image
-from sklearn.metrics import roc_auc_score
-from transformers import Qwen2VLForConditionalGeneration, Qwen2VLProcessor
 
 from utils.data_loader import get_data_loader
 from utils.general_utils import set_seeds, extract_metrics_loco, siglip_denormalize, SinusoidalPositionalEmbedding2D
@@ -20,9 +18,60 @@ from utils.prompts import get_prompt
 from utils.metrics_utils import calculate_au_pro
 
 from models.teacher import ViTFeatureExtractor, LLMFeatureExtractor, QwenViTFeatureExtractor, QwenLLMFeatureExtractor
-from models.student import ResidualFeatureProjectionMLP, FeatureProjectionMLP, FeatureProjectionBottleneckMLP
+from models.student import FeatureProjectionMLP
 
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
+
+DATASET_DEFAULTS = {
+    'loco': {
+        'dataset_path': './datasets/mvtec_loco',
+        'checkpoint_folder': './checkpoints/checkpoints_loco',
+        'anomaly_maps_dir': './results/loco/anomaly_maps',
+        'quantitative_folder': './results/loco/quantitatives_loco',
+        'qualitative_folder': './results/loco/qualitatives_loco',
+    },
+    'visa': {
+        'dataset_path': './datasets/visa',
+        'checkpoint_folder': './checkpoints/checkpoints_visa',
+        'anomaly_maps_dir': './results/visa/anomaly_maps',
+        'quantitative_folder': './results/visa/quantitatives_visa',
+        'qualitative_folder': './results/visa/qualitatives_visa',
+    },
+}
+
+
+def resolve_dataset_paths(args):
+    for argument, default_value in DATASET_DEFAULTS[args.dataset_name].items():
+        if getattr(args, argument) is None:
+            setattr(args, argument, default_value)
+
+
+def load_qwen(dtype):
+    try:
+        from transformers import Qwen2VLForConditionalGeneration, Qwen2VLProcessor
+    except ImportError as exc:
+        raise ImportError(
+            "Qwen2-VL requires transformers>=4.45.2,<5. "
+            "Install the dependencies from requirements.txt."
+        ) from exc
+
+    model_name = "Qwen/Qwen2-VL-7B-Instruct"
+    model = Qwen2VLForConditionalGeneration.from_pretrained(
+        model_name, torch_dtype=dtype, device_map="auto"
+    ).eval()
+    processor = Qwen2VLProcessor.from_pretrained(model_name)
+    return model, processor
+
+
+def reshape_spatial_map(values, spatial_shape, feature_name):
+    height, width = spatial_shape
+    expected_values = height * width
+    if values.numel() != expected_values:
+        raise RuntimeError(
+            f"{feature_name} produced {values.numel()} anomaly scores, but its "
+            f"runtime grid is {height}x{width} ({expected_values} scores)."
+        )
+    return values.reshape(1, 1, height, width)
 
 def run_evaluation_pipeline_loco(args):
     eval_script_path = os.path.join("mvtec_loco_ad_evaluation", "evaluate_experiment.py")
@@ -32,7 +81,7 @@ def run_evaluation_pipeline_loco(args):
     print(f"\nRunning evaluation for {args.class_name}...")
     
     cmd = [
-        "python3", eval_script_path,
+        sys.executable, eval_script_path,
         "--object_name", args.class_name,
         "--dataset_base_dir", args.dataset_path,
         "--anomaly_maps_dir", args.anomaly_maps_dir,
@@ -40,16 +89,11 @@ def run_evaluation_pipeline_loco(args):
         "--num_parallel_workers", "10", 
     ]
     
-    try:
-        subprocess.run(cmd, check=True)
-    except subprocess.CalledProcessError as e:
-        print(f"Error running evaluation script: {e}")
-        return
+    subprocess.run(cmd, check=True)
 
     metrics_path = os.path.join(quantitative_dir, "metrics.json")
     if not os.path.exists(metrics_path):
-        print(f"metrics.json not found at {metrics_path}")
-        return
+        raise FileNotFoundError(f"Evaluation did not create {metrics_path}")
 
     with open(metrics_path, 'r') as f:
         metrics = json.load(f)
@@ -92,7 +136,15 @@ def run_evaluation_pipeline_loco(args):
 def infer(args):
     set_seeds()
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    dtype = torch.bfloat16
+    dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
+
+    plt = None
+    if args.produce_qualitatives:
+        import matplotlib.pyplot as plt
+
+    tifffile = None
+    if args.dataset_name == 'loco':
+        import tifffile
 
     vit_label = getattr(args, 'vit_label', args.label)
     llm_label = args.label
@@ -107,8 +159,10 @@ def infer(args):
     prompt_template = None
     if args.students_blocks in ['Both_LLM', 'Full']:
         prompt_template = get_prompt(args.dataset_name, args.mllm, 'generic')
-        if prompt_template is None and args.dataset_name == 'visa':
-             prompt_template = get_prompt(args.dataset_name, args.mllm, 'grounding') # fallback
+        if prompt_template is None:
+            raise ValueError(
+                f"No generic prompt is configured for {args.dataset_name}/{args.mllm}."
+            )
 
     students = {}
     teachers = {}
@@ -119,9 +173,7 @@ def infer(args):
     actual_pe_dim = pe_dim if use_pe else 0
 
     if args.mllm == 'qwen':
-        qwen_model_name = "Qwen/Qwen2-VL-7B-Instruct"
-        shared_model = Qwen2VLForConditionalGeneration.from_pretrained(qwen_model_name, dtype=torch.bfloat16, device_map="auto").eval()
-        shared_processor = Qwen2VLProcessor.from_pretrained(qwen_model_name)
+        shared_model, shared_processor = load_qwen(dtype)
         act_layer = torch.nn.SiLU
     else:
         act_layer = torch.nn.SiLU if args.students_blocks in ['Both_LLM', 'Full'] else torch.nn.GELU
@@ -132,10 +184,9 @@ def infer(args):
             grid_size = args.img_size // teachers['fe'].patch_size
             embed_dim = teachers['fe'].embed_dim
         else:
-            teachers['fe'] = QwenViTFeatureExtractor(model=shared_model, processor=shared_processor, layers=args.vit_layers).to(device, dtype=dtype).eval()
-            FACTOR = 28
-            new_h, new_w = round(args.img_size / FACTOR) * FACTOR, round(args.img_size / FACTOR) * FACTOR
-            grid_size = new_h // 14
+            teachers['fe'] = QwenViTFeatureExtractor(
+                model=shared_model, processor=shared_processor, layers=args.vit_layers
+            ).eval()
             embed_dim = shared_model.visual.embed_dim
 
         if use_pe:
@@ -155,10 +206,9 @@ def infer(args):
             grid_size = 14
             embed_dim = teachers['fe'].embed_dim
         else:
-            teachers['fe'] = QwenLLMFeatureExtractor(model=shared_model, processor=shared_processor, layers=args.llm_layers).to(device).eval()
-            FACTOR = 28
-            new_h, new_w = round(args.img_size / FACTOR) * FACTOR, round(args.img_size / FACTOR) * FACTOR
-            grid_size = new_h // 28
+            teachers['fe'] = QwenLLMFeatureExtractor(
+                model=shared_model, processor=shared_processor, layers=args.llm_layers
+            ).eval()
             embed_dim = shared_model.config.hidden_size
 
         if use_pe:
@@ -182,12 +232,12 @@ def infer(args):
             vit_embed_dim = teachers['vit_fe'].embed_dim
             llm_embed_dim = teachers['llm_fe'].embed_dim
         else:
-            teachers['vit_fe'] = QwenViTFeatureExtractor(model=shared_model, processor=shared_processor, layers=args.vit_layers).to(device, dtype=dtype).eval()
-            teachers['llm_fe'] = QwenLLMFeatureExtractor(model=shared_model, processor=shared_processor, layers=args.llm_layers).to(device).eval()
-            FACTOR = 28
-            new_h, new_w = round(args.img_size / FACTOR) * FACTOR, round(args.img_size / FACTOR) * FACTOR
-            grid_size_vit = new_h // 14
-            grid_size_llm = new_h // 28
+            teachers['vit_fe'] = QwenViTFeatureExtractor(
+                model=shared_model, processor=shared_processor, layers=args.vit_layers
+            ).eval()
+            teachers['llm_fe'] = QwenLLMFeatureExtractor(
+                model=shared_model, processor=shared_processor, layers=args.llm_layers
+            ).eval()
             vit_embed_dim = shared_model.visual.embed_dim
             llm_embed_dim = shared_model.config.hidden_size
 
@@ -195,8 +245,9 @@ def infer(args):
             pe_generators['vit'] = SinusoidalPositionalEmbedding2D(pe_dim=pe_dim, size_h=grid_size_vit).to(device, dtype=dtype)
             pe_generators['llm'] = SinusoidalPositionalEmbedding2D(pe_dim=pe_dim, size_h=grid_size_llm).to(device, dtype=dtype)
 
-        students['vit_fw'] = FeatureProjectionMLP(in_features=vit_embed_dim, out_features=vit_embed_dim, pe_dim=actual_pe_dim, reduction_factor=0.4).to(device=device, dtype=dtype)
-        students['vit_bw'] = FeatureProjectionMLP(in_features=vit_embed_dim, out_features=vit_embed_dim, pe_dim=actual_pe_dim, reduction_factor=0.4).to(device=device, dtype=dtype)
+        vit_act_layer = torch.nn.SiLU if args.mllm == 'qwen' else torch.nn.GELU
+        students['vit_fw'] = FeatureProjectionMLP(in_features=vit_embed_dim, out_features=vit_embed_dim, pe_dim=actual_pe_dim, act_layer=vit_act_layer, reduction_factor=0.4).to(device=device, dtype=dtype)
+        students['vit_bw'] = FeatureProjectionMLP(in_features=vit_embed_dim, out_features=vit_embed_dim, pe_dim=actual_pe_dim, act_layer=vit_act_layer, reduction_factor=0.4).to(device=device, dtype=dtype)
         
         students['llm_fw'] = FeatureProjectionMLP(in_features=llm_embed_dim, out_features=llm_embed_dim, pe_dim=actual_pe_dim, act_layer=torch.nn.SiLU, reduction_factor=0.4).to(device=device, dtype=dtype)
         students['llm_bw'] = FeatureProjectionMLP(in_features=llm_embed_dim, out_features=llm_embed_dim, pe_dim=actual_pe_dim, act_layer=torch.nn.SiLU, reduction_factor=0.4).to(device=device, dtype=dtype)
@@ -226,8 +277,10 @@ def infer(args):
         image_labels, pixel_labels = [], []
         image_preds, pixel_preds = [], []
         inference_time = []
-        start_event = torch.cuda.Event(enable_timing=True)
-        end_event = torch.cuda.Event(enable_timing=True)
+        use_cuda_timing = device == 'cuda'
+        if use_cuda_timing:
+            start_event = torch.cuda.Event(enable_timing=True)
+            end_event = torch.cuda.Event(enable_timing=True)
 
     for batch in tqdm(test_loader, desc=f'Inferencing {args.class_name}'):
         if args.dataset_name == 'loco':
@@ -236,7 +289,7 @@ def infer(args):
         else:
             pil_img, tensor_img, gt, label, img_path_list = batch
             img_path = img_path_list[0]
-            defect_class_str = img_path.split('/')[-3]
+            defect_class_str = os.path.basename(os.path.dirname(img_path))
 
         image_name_str = img_path.split('/')[-1]
         file_name_no_ext = os.path.splitext(image_name_str)[0]
@@ -251,13 +304,21 @@ def infer(args):
             tensor_img = tensor_img.to(device, dtype=dtype)
             
             if args.dataset_name == 'visa':
-                start_event.record()
+                if use_cuda_timing:
+                    start_event.record()
+                else:
+                    cpu_start_time = time.perf_counter()
 
             combined_anomaly_map = None
 
             if args.students_blocks == 'Both_ViT':
                 input_data = pil_img if args.mllm == 'qwen' else tensor_img
-                first_patch, second_patch = teachers['fe'](input_data)
+                if args.mllm == 'qwen':
+                    first_patch, second_patch, spatial_shapes = teachers['fe'](input_data)
+                    spatial_shape = spatial_shapes[0]
+                else:
+                    first_patch, second_patch = teachers['fe'](input_data)
+                    spatial_shape = (grid_size, grid_size)
                 
                 if use_pe:
                     pe = pe_generators['vit'](first_patch)
@@ -272,14 +333,20 @@ def infer(args):
                 first_map = 1 - torch.nn.functional.cosine_similarity(pred_1st_patch.float(), first_patch.float(), dim=-1)
                 second_map = 1 - torch.nn.functional.cosine_similarity(pred_2nd_patch.float(), second_patch.float(), dim=-1)
                 
-                combined_anomaly_map = (first_map * second_map).reshape(1, 1, grid_size, grid_size)
+                combined_anomaly_map = reshape_spatial_map(
+                    first_map * second_map, spatial_shape, 'ViT features'
+                )
 
             elif args.students_blocks == 'Both_LLM':
                 input_data = pil_img
                 if args.mllm == 'qwen':
-                    first_patch, second_patch = teachers['fe'](input_data, prompt_template)
+                    first_patch, second_patch, spatial_shapes = teachers['fe'](
+                        input_data, prompt_template
+                    )
+                    spatial_shape = spatial_shapes[0]
                 else:
                     first_patch, second_patch = teachers['fe'](input_data)
+                    spatial_shape = (grid_size, grid_size)
                 
                 if use_pe:
                     pe = pe_generators['llm'](first_patch)
@@ -294,16 +361,24 @@ def infer(args):
                 first_map = 1 - torch.nn.functional.cosine_similarity(pred_1st_patch.float(), first_patch.float(), dim=-1)
                 second_map = 1 - torch.nn.functional.cosine_similarity(pred_2nd_patch.float(), second_patch.float(), dim=-1)
                 
-                combined_anomaly_map = (first_map * second_map).reshape(1, 1, grid_size, grid_size)
+                combined_anomaly_map = reshape_spatial_map(
+                    first_map * second_map, spatial_shape, 'LLM features'
+                )
 
             elif args.students_blocks == 'Full':
                 input_data_vit = pil_img if args.mllm == 'qwen' else tensor_img
-                vit_1st, vit_2nd = teachers['vit_fe'](input_data_vit)
-                
                 if args.mllm == 'qwen':
-                    llm_1st, llm_2nd = teachers['llm_fe'](pil_img, prompt_template)
+                    vit_1st, vit_2nd, vit_shapes = teachers['vit_fe'](input_data_vit)
+                    llm_1st, llm_2nd, llm_shapes = teachers['llm_fe'](
+                        pil_img, prompt_template
+                    )
+                    vit_shape = vit_shapes[0]
+                    llm_shape = llm_shapes[0]
                 else:
+                    vit_1st, vit_2nd = teachers['vit_fe'](input_data_vit)
                     llm_1st, llm_2nd = teachers['llm_fe'](pil_img)
+                    vit_shape = (grid_size_vit, grid_size_vit)
+                    llm_shape = (grid_size_llm, grid_size_llm)
                 
                 if use_pe:
                     pe_vit = pe_generators['vit'](vit_1st) * pe_alpha
@@ -327,10 +402,23 @@ def infer(args):
                 llm_fw_map = 1 - torch.nn.functional.cosine_similarity(pred_llm_2nd.float(), llm_2nd.float(), dim=-1)
                 llm_bw_map = 1 - torch.nn.functional.cosine_similarity(pred_llm_1st.float(), llm_1st.float(), dim=-1)
 
-                vit_comb = (vit_fw_map.reshape(1, 1, grid_size_vit, grid_size_vit) * vit_bw_map.reshape(1, 1, grid_size_vit, grid_size_vit))
-                
-                llm_fw_res = torch.nn.functional.interpolate(llm_fw_map.reshape(1, 1, grid_size_llm, grid_size_llm), size=(grid_size_vit, grid_size_vit), mode='bilinear', align_corners=False)
-                llm_bw_res = torch.nn.functional.interpolate(llm_bw_map.reshape(1, 1, grid_size_llm, grid_size_llm), size=(grid_size_vit, grid_size_vit), mode='bilinear', align_corners=False)
+                vit_comb = (
+                    reshape_spatial_map(vit_fw_map, vit_shape, 'ViT forward features')
+                    * reshape_spatial_map(vit_bw_map, vit_shape, 'ViT backward features')
+                )
+
+                llm_fw_res = torch.nn.functional.interpolate(
+                    reshape_spatial_map(llm_fw_map, llm_shape, 'LLM forward features'),
+                    size=vit_shape,
+                    mode='bilinear',
+                    align_corners=False,
+                )
+                llm_bw_res = torch.nn.functional.interpolate(
+                    reshape_spatial_map(llm_bw_map, llm_shape, 'LLM backward features'),
+                    size=vit_shape,
+                    mode='bilinear',
+                    align_corners=False,
+                )
                 llm_comb = llm_fw_res * llm_bw_res
                 
                 combined_anomaly_map = vit_comb + llm_comb
@@ -346,9 +434,12 @@ def infer(args):
             combined_anomaly_map = torch.nn.functional.interpolate(combined_anomaly_map, size=(orig_h, orig_w), mode='bilinear')
             
             if args.dataset_name == 'visa':
-                end_event.record()
-                torch.cuda.synchronize()
-                inference_time.append(start_event.elapsed_time(end_event))
+                if use_cuda_timing:
+                    end_event.record()
+                    torch.cuda.synchronize()
+                    inference_time.append(start_event.elapsed_time(end_event))
+                else:
+                    inference_time.append((time.perf_counter() - cpu_start_time) * 1000)
 
             map_numpy = combined_anomaly_map.to(torch.float32).cpu().detach().numpy().squeeze()
 
@@ -426,6 +517,8 @@ def infer(args):
         run_evaluation_pipeline_loco(args)
     else:
         # VisA metric calculation
+        from sklearn.metrics import roc_auc_score
+
         au_pros_q4, _, weights = calculate_au_pro(gts, predictions, weighted=False)
         q1, q2, q3 = np.quantile(weights, 0.25), np.quantile(weights, 0.5), np.quantile(weights, 0.75)
         
@@ -475,18 +568,19 @@ if __name__ == '__main__':
                         help='Dataset name.')
     parser.add_argument('--mllm', type=str, default='deepseek', choices=['deepseek', 'qwen'],
                         help='Which MLLM to use as teacher.')
-    parser.add_argument('--checkpoint_folder', default = './checkpoints/checkpoints_loco', type = str,
-                        help = 'Path to the folder containing students checkpoints.')
-    parser.add_argument('--anomaly_maps_dir', default='./results/loco/anomaly_maps', type=str,
-                        help='Base directory where anomaly maps will be saved.')
-    parser.add_argument('--dataset_path', default = './datasets/mvtec_loco', type = str,
-                        help = 'Dataset path.')
-    parser.add_argument('--quantitative_folder', default='./results/loco/quantitatives_loco', type=str,
-                        help='Path to the folder in which to save the quantitatives.')
-    parser.add_argument('--qualitative_folder', default='./results/loco/qualitatives_loco', type=str,
-                        help='Path to save qualitatives.')
-    parser.add_argument('--produce_qualitatives', default=True, action='store_true',
-                        help='Whether to produce qualitatives or not.')
+    parser.add_argument('--checkpoint_folder', default=None, type=str,
+                        help='Checkpoint directory. Defaults to a dataset-specific path.')
+    parser.add_argument('--anomaly_maps_dir', default=None, type=str,
+                        help='Anomaly-map directory. Defaults to a dataset-specific path.')
+    parser.add_argument('--dataset_path', default=None, type=str,
+                        help='Dataset path. Defaults to a dataset-specific path.')
+    parser.add_argument('--quantitative_folder', default=None, type=str,
+                        help='Quantitative-results directory. Defaults to a dataset-specific path.')
+    parser.add_argument('--qualitative_folder', default=None, type=str,
+                        help='Qualitative-results directory. Defaults to a dataset-specific path.')
+    parser.add_argument('--produce_qualitatives', default=True,
+                        action=argparse.BooleanOptionalAction,
+                        help='Produce qualitative plots (use --no-produce-qualitatives to disable).')
     parser.add_argument('--class_name', default = "breakfast_box", type = str,
                         help = 'Category name.')
     parser.add_argument('--epochs_no', default = 50, type = int,
@@ -511,4 +605,5 @@ if __name__ == '__main__':
                         help='Positional encoding dimension to be concatenated')
 
     args = parser.parse_args()
+    resolve_dataset_paths(args)
     infer(args)

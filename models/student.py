@@ -1,5 +1,4 @@
 import torch
-from torchsummary import summary
 
 class FeatureProjectionMLP(torch.nn.Module):
     def __init__(self, in_features = None, out_features = None, pe_dim=0, act_layer = torch.nn.GELU, reduction_factor = 1):  # GELU for ViT student and SiLU for LLM student
@@ -294,9 +293,6 @@ class FeatureProjectionMLP_TrainableProj(torch.nn.Module):
         x = self.act_fcn(self.projection(x))
         return self.output(x)
     
-import torch
-import math
-
 class FeatureProjectionMLP_TrainableScaleSum(torch.nn.Module):
     def __init__(self, in_features=None, out_features=None, pe_dim=0, act_layer=torch.nn.GELU, reduction_factor=1):
         super().__init__()
@@ -378,4 +374,4 @@ if __name__ == "__main__":
         reduction_factor=REDUCTION
     ).to(device)
 
-    summary(student_model, input_size=(IN_FEATURES,))
+    print(student_model)

@@ -1,6 +1,7 @@
 from utils.prompts_loco import PROMPTS_CONFIG as PROMPTS_LOCO
 from utils.prompts_loco import PROMPTS_QWEN as PROMPTS_QWEN_LOCO
 from utils.prompts_visa import PROMPTS_CONFIG as PROMPTS_VISA
+from utils.prompts_visa import PROMPTS_QWEN as PROMPTS_QWEN_VISA
 
 def get_prompt(dataset, model_type, prompt_type, class_name=None):
     """
@@ -12,7 +13,7 @@ def get_prompt(dataset, model_type, prompt_type, class_name=None):
         else:
             prompts = PROMPTS_LOCO
     elif dataset == 'visa':
-        prompts = PROMPTS_VISA
+        prompts = PROMPTS_QWEN_VISA if model_type == 'qwen' else PROMPTS_VISA
     else:
         raise ValueError(f"Unknown dataset {dataset}")
 

@@ -19,6 +19,16 @@ PROMPTS_CONFIG = {
         {"role": "<|Assistant|>", "content": ""}
     ],
 
+    # Alias used by the unified training and inference entry points.
+    "generic": [
+        {"role": "<|User|>",
+         "content": (
+             "The industrial product shown in this image is defect-free. "
+             "All components satisfy the required quality standards.\n<image>"
+         )},
+        {"role": "<|Assistant|>", "content": ""}
+    ],
+
     # -------------------
     # GENERIC WITH GROUNDING
     # -------------------
@@ -130,5 +140,48 @@ PROMPTS_CONFIG = {
             )
         },
         {"role": "<|Assistant|>", "content": ""}
+    ],
+}
+
+
+# Qwen chat templates use standard role names and typed multimodal content,
+# unlike the DeepSeek-specific templates above.
+PROMPTS_QWEN = {
+    "just_image": [
+        {"role": "user", "content": [{"type": "image"}]},
+        {"role": "assistant", "content": ""},
+    ],
+    "generic": [
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "text",
+                    "text": (
+                        "The industrial product shown in this image is defect-free. "
+                        "All components satisfy the required quality standards."
+                    ),
+                },
+                {"type": "image"},
+            ],
+        },
+        {"role": "assistant", "content": ""},
+    ],
+    "grounding": [
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "text",
+                    "text": (
+                        "This image shows a compliant industrial product where all "
+                        "required components are present, correctly aligned, and free "
+                        "from defects or placement errors."
+                    ),
+                },
+                {"type": "image"},
+            ],
+        },
+        {"role": "assistant", "content": ""},
     ],
 }

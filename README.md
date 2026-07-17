@@ -22,12 +22,19 @@ The framework leverages the powerful visual and linguistic understanding of stat
 
 ## Installation & Setup
 
-1.  **Environment**: Ensure you have Python 3.9+ and install the required dependencies (PyTorch, Transformers, WandB, etc.).
+1.  **Environment**: Create and activate a Python 3.9+ environment, then install the pinned-compatible dependency ranges:
     ```bash
-    pip install torch torchvision transformers wandb pandas numpy scipy
+    python -m pip install -r requirements.txt
     ```
-2.  **MLLM Dependencies**: If using DeepSeek-VL2 or Qwen2-VL, ensure you install their specific library dependencies as detailed in their respective official documentation (`deepseek-vl2` and `Qwen2-VL`).
-3.  **Datasets**: Download the **MVTec LOCO AD** and **VisA** datasets and place them in the `./datasets` directory (e.g., `./datasets/mvtec_loco` and `./datasets/visa`).
+   Install a PyTorch build matching your CUDA version when using a GPU.
+2.  **DeepSeek-VL2**: DeepSeek runs require its additional package. Install it from the official project:
+    ```bash
+    git clone https://github.com/deepseek-ai/DeepSeek-VL2.git
+    python -m pip install -e ./DeepSeek-VL2
+    ```
+    Qwen2-VL support is provided by the Transformers version in `requirements.txt`.
+3.  **Datasets**: Download the **MVTec LOCO AD** and **VisA** datasets. Dataset-aware defaults are `./datasets/mvtec_loco` for LOCO and `./datasets/visa` for VisA. Custom locations can be supplied with `--dataset_path`.
+4.  **Experiment tracking**: W&B is disabled by default, so training does not require login or network access. Enable it with `--wandb_mode online` or use `--wandb_mode offline`.
 
 ## Usage
 
@@ -40,6 +47,7 @@ The training script distills knowledge from the Teacher blocks into the Student 
 *   `--students_blocks`: Defines which blocks to train (`Both_ViT` for Vision blocks, `Both_LLM` for Language blocks).
 *   `--layers`: The layer indices to extract features from (e.g., `0 1` or `11 15`).
 *   `--label`: Identifier used for saving checkpoints.
+*   `--wandb_mode`: `disabled` (default), `offline`, or `online`.
 
 ### 2. Inference (`infer.py`)
 The inference script evaluates the trained students and computes metrics. It can also combine both Vision and Language student predictions using the `Full` mode.
@@ -48,6 +56,9 @@ The inference script evaluates the trained students and computes metrics. It can
 *   `--students_blocks`: Can be `Both_ViT`, `Both_LLM`, or `Full` (combines both blocks for a comprehensive anomaly map).
 *   `--llm_layers` / `--vit_layers`: The layer indices used during the training phase.
 *   `--label` / `--vit_label`: The corresponding labels used to load the saved checkpoints.
+*   `--no-produce-qualitatives`: Disable qualitative plot generation and its Matplotlib overhead.
+
+Dataset-specific checkpoint and result folders are selected automatically unless their corresponding path arguments are supplied explicitly.
 
 ### Examples
 

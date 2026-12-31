@@ -26,7 +26,7 @@ The framework leverages the powerful visual and linguistic understanding of stat
     ```bash
     python -m pip install -r requirements.txt
     ```
-   Install a PyTorch build matching your CUDA version when using a GPU.
+    Install a PyTorch build matching your CUDA version when using a GPU.
    
 2.  **DeepSeek-VL2**: DeepSeek runs require its additional package. Install it from the official project:
     ```bash

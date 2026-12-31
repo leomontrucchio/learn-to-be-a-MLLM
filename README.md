@@ -27,14 +27,17 @@ The framework leverages the powerful visual and linguistic understanding of stat
     python -m pip install -r requirements.txt
     ```
    Install a PyTorch build matching your CUDA version when using a GPU.
+   
 2.  **DeepSeek-VL2**: DeepSeek runs require its additional package. Install it from the official project:
     ```bash
     git clone https://github.com/deepseek-ai/DeepSeek-VL2.git
     python -m pip install -e ./DeepSeek-VL2
     ```
     Qwen2-VL support is provided by the Transformers version in `requirements.txt`.
-3.  **Datasets**: Download the **MVTec LOCO AD** and **VisA** datasets. Dataset-aware defaults are `./datasets/mvtec_loco` for LOCO and `./datasets/visa` for VisA. Custom locations can be supplied with `--dataset_path`.
-4.  **Experiment tracking**: W&B is disabled by default, so training does not require login or network access. Enable it with `--wandb_mode online` or use `--wandb_mode offline`.
+    
+4.  **Datasets**: Download the **MVTec LOCO AD** and **VisA** datasets. Dataset-aware defaults are `./datasets/mvtec_loco` for LOCO and `./datasets/visa` for VisA. Custom locations can be supplied with `--dataset_path`.
+
+6.  **Experiment tracking**: W&B is disabled by default, so training does not require login or network access. Enable it with `--wandb_mode online` or use `--wandb_mode offline`.
 
 ## Usage
 

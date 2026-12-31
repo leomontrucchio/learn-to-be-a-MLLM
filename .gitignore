@@ -1,9 +1,25 @@
-__pycache__
-models/__pycache__
-utils_visa/__pycache__
-utils_mvtec_loco/__pycache__
-checkpoints
-wandb
-results
+# Python environment & caches
+.venv/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+
+# Local config & secrets
+.env
+.claude/settings.local.json
+
+# Datasets, outputs, checkpoints, and logs
 datasets
+checkpoints
+results
+wandb
 features
+*.pt
+*.pth
+*.ckpt
+*.onnx
+
+# OS / editor
+.DS_Store
+*.code-workspace
